@@ -228,6 +228,19 @@
       padding: 14px 16px;
     }
     .note ul { padding-left: 18px; margin-top: 4px; }
+    .blocked {
+      margin-top: 24px;
+      background: #fffaf0;
+      border: 1px solid #f5d9a8;
+      border-radius: 12px;
+      padding: 20px 22px;
+    }
+    .blocked h2 { font-size: 17px; color: #8a4b00; margin-bottom: 6px; }
+    .blocked .desc { font-size: 14px; color: #4b5563; }
+    .blocked .site { font-size: 13px; color: #6b7280; margin-bottom: 12px; word-break: break-all; }
+    .blocked h3 { font-size: 14px; margin: 14px 0 6px; }
+    .blocked ol { padding-left: 20px; font-size: 14px; color: #374151; }
+    .blocked code { background: #f3f4f6; border-radius: 4px; padding: 1px 5px; font-size: 13px; }
     .hidden { display: none !important; }
     footer { text-align: center; font-size: 13px; color: #8a919b; padding: 24px; }
 
@@ -249,9 +262,21 @@
       <input type="text" id="url" placeholder="예: https://www.example.com" autocomplete="off" spellcheck="false">
       <button type="submit" class="btn-primary" id="btn">점검하기</button>
     </form>
-    <p class="hint">공개된 웹페이지 코드, 같은 사이트의 스크립트 파일, GTM 설정 파일만 확인해요. 사이트의 방문자 수 같은 GA 데이터는 볼 수 없어요.</p>
+    <p class="hint">공개된 웹페이지 코드, 같은 회사의 스크립트 파일, GTM 설정 파일만 확인해요. 사이트의 방문자 수 같은 GA 데이터는 볼 수 없어요.</p>
 
     <div id="message" class="message hidden"></div>
+
+    <div id="blocked" class="blocked hidden">
+      <h2>이 사이트는 자동 점검이 막혀 있어요</h2>
+      <div class="site" id="blockedSite"></div>
+      <div class="desc" id="blockedDesc"></div>
+      <h3>대신 이렇게 확인해 보세요</h3>
+      <ol>
+        <li>크롬에서 사이트를 직접 열고 <code>F12</code> → <strong>Network</strong> 탭에서 <code>collect</code>를 검색하면 GA4로 전송되는 이벤트(<code>en=</code>)를 볼 수 있어요.</li>
+        <li>같은 화면의 <strong>Console</strong> 탭에 <code>Object.keys(google_tag_manager)</code>를 입력하면 작동 중인 GTM·GA4 ID가 나와요.</li>
+        <li>Google의 <strong>Tag Assistant</strong>(tagassistant.google.com)로도 설치된 태그를 확인할 수 있어요.</li>
+      </ol>
+    </div>
 
     <div id="result" class="hidden">
       <!-- 요약 -->
@@ -324,7 +349,8 @@
       <ul>
         <li>GA4가 자동으로 수집하는 이벤트(session_start, first_visit 등)</li>
         <li>GA4 관리 화면의 '이벤트 생성/수정' 기능으로 만든 이벤트</li>
-        <li>같은 사이트의 스크립트 파일은 최대 15개까지만 확인해요. 다른 업체의 파일이나, 화면이 동작하면서 나중에 불러오는 파일 안의 이벤트는 놓칠 수 있어요.</li>
+        <li>같은 회사의 스크립트 파일은 최대 40개(합계 12MB)까지만 확인해요. 다른 업체의 파일이나, 화면이 동작하면서 나중에 불러오는 파일 안의 이벤트는 놓칠 수 있어요.</li>
+        <li>보안 장치가 자동 접속을 막는 사이트는 점검할 수 없어요. 이 경우 화면에 따로 안내해 드려요.</li>
         <li>코드에 적혀 있다고 해서 실제로 전송되는 것은 아니에요. 실제 전송 여부는 크롬 개발자 도구(Network 탭에서 collect 검색)로 확인하세요.</li>
       </ul>
     </div>
@@ -502,6 +528,16 @@
       result.className = '';
     }
 
+    function renderBlocked(data) {
+      var b = data.blocked || {};
+      document.getElementById('blockedSite').textContent = (data.title ? data.title + ' · ' : '') + data.finalUrl;
+      document.getElementById('blockedDesc').textContent =
+        '사이트의 보안 장치' + (b.provider ? '(' + b.provider + ')' : '') + '가 자동 접속을 막아서, 실제 페이지 대신 ' +
+        (b.reason || '보안 화면') + '을 받았어요. 그래서 GA가 설치되어 있는지 이 도구로는 판단할 수 없어요. ' +
+        'GA가 없다는 뜻이 아니에요.';
+      document.getElementById('blocked').className = 'blocked';
+    }
+
     document.getElementById('search').addEventListener('input', function (e) {
       state.query = e.target.value.trim();
       renderEvents();
@@ -536,6 +572,7 @@
       btn.disabled = true;
       btn.textContent = '점검 중…';
       result.className = 'hidden';
+      document.getElementById('blocked').className = 'blocked hidden';
       showMessage('loading', '페이지, 스크립트 파일, GTM 설정을 불러와 점검하고 있어요. 최대 30초 정도 걸릴 수 있어요.');
 
       fetch('/api/check?url=' + encodeURIComponent(url))
@@ -545,7 +582,11 @@
             return data;
           });
         })
-        .then(function (data) { hideMessage(); render(data); })
+        .then(function (data) {
+          hideMessage();
+          if (data.blocked) { renderBlocked(data); return; }
+          render(data);
+        })
         .catch(function (err) { showMessage('error', err.message || '점검에 실패했어요.'); })
         .finally(function () { btn.disabled = false; btn.textContent = '점검하기'; });
     });
