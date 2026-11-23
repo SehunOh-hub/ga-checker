@@ -405,22 +405,27 @@ function parseGtmResource(js) {
 
 function extractGtmEvents(js, gtmId, store) {
   const parsed = parseGtmResource(js);
-  if (!parsed) return { ok: false, tagCount: 0 };
+  if (!parsed) return { ok: false, tagCount: 0, ga4Ids: [] };
   const source = { type: 'gtm', id: gtmId };
   let tagCount = 0;
+
+  // GTM 설정 안에 들어 있는 GA4 측정 ID
+  const resourceText = parsed.raw || JSON.stringify(parsed.resource);
+  const ga4Ids = [...new Set(resourceText.match(/\bG-[A-Z0-9]{8,12}\b/g) || [])];
 
   if (parsed.resource) {
     const macros = parsed.resource.macros || [];
     const tags = parsed.resource.tags || [];
     tags.forEach((tag) => {
-      if (!tag || (tag.function !== '__gaawe' && !('vtp_eventName' in tag))) return;
+      // GA4 이벤트 태그(__gaawe)만 봅니다. 다른 업체 템플릿 태그는 제외해요.
+      if (!tag || tag.function !== '__gaawe') return;
       tagCount++;
       const nm = resolveGtmValue(tag.vtp_eventName, macros);
       const params = new Set();
       collectGtmParams(tag, macros, params, new Set());
       store.add(nm.name, [...params], source, nm.variable);
     });
-    return { ok: true, tagCount };
+    return { ok: true, tagCount, ga4Ids };
   }
 
   // 해석에 실패하면 글자 패턴으로 최대한 찾기
@@ -436,7 +441,7 @@ function extractGtmEvents(js, gtmId, store) {
     while ((p = pRe.exec(body))) params.push(p[1]);
     store.add(name, params, source, !nm);
   });
-  return { ok: true, tagCount };
+  return { ok: true, tagCount, ga4Ids };
 }
 
 async function analyzeGtmContainers(gtmIds, store) {
@@ -444,11 +449,11 @@ async function analyzeGtmContainers(gtmIds, store) {
   return Promise.all(ids.map(async (id) => {
     try {
       const page = await fetchPage('https://www.googletagmanager.com/gtm.js?id=' + encodeURIComponent(id));
-      if (page.status !== 200) return { id, ok: false, tagCount: 0 };
+      if (page.status !== 200) return { id, ok: false, tagCount: 0, ga4Ids: [] };
       const r = extractGtmEvents(page.html, id, store);
-      return { id, ok: r.ok, tagCount: r.tagCount };
+      return { id, ok: r.ok, tagCount: r.tagCount, ga4Ids: r.ga4Ids || [] };
     } catch (e) {
-      return { id, ok: false, tagCount: 0 };
+      return { id, ok: false, tagCount: 0, ga4Ids: [] };
     }
   }));
 }
@@ -517,6 +522,9 @@ function analyzeHtml(html, store) {
   const nsRe = /googletagmanager\.com\/ns\.html\?id=(GTM-[A-Z0-9]+)/gi;
   while ((m = nsRe.exec(html))) classify(m[1]);
 
+  // Next.js 같은 사이트는 GTM ID가 페이지 데이터 안에만 들어 있어요 (예: "gtmId":"GTM-XXXX")
+  (html.match(/\bGTM-[A-Z0-9]{4,12}\b/g) || []).forEach(classify);
+
   const toolPatterns = [
     ['네이버 애널리틱스', /wcs\.naver\.net\/wcslog\.js|wcs_add\s*\[/i],
     ['카카오 픽셀', /t1\.daumcdn\.net\/kas\/static\/kp\.js|kakaoPixel\(/i],
@@ -572,6 +580,7 @@ function buildChecks(a, page, events, gtmResults) {
   if (page.finalUrl.startsWith('https://')) add('pass', '보안 연결(HTTPS)', 'HTTPS로 연결되어 있어요.');
   else add('warn', '보안 연결(HTTPS)', 'HTTPS가 아니에요. 보안과 데이터 정확도를 위해 HTTPS 사용을 권장해요.');
 
+  const gtmGa4 = [...new Set(gtmResults.flatMap((r) => r.ga4Ids || []))].filter((id) => !a.ids.ga4.includes(id));
   const hasGa4 = a.ids.ga4.length > 0;
   const hasGtm = a.ids.gtm.length > 0 || a.gtmLoads.length > 0;
   const hasGT = a.ids.googleTag.length > 0;
@@ -579,7 +588,10 @@ function buildChecks(a, page, events, gtmResults) {
 
   // GA4 설치
   if (hasGa4) {
-    add('pass', 'GA4 설치', `GA4 측정 ID를 찾았어요: ${a.ids.ga4.join(', ')}`);
+    const extra = gtmGa4.length ? ` (GTM 설정 안에서도 ${gtmGa4.join(', ')}를 찾았어요)` : '';
+    add('pass', 'GA4 설치', `GA4 측정 ID를 찾았어요: ${a.ids.ga4.join(', ')}${extra}`);
+  } else if (gtmGa4.length) {
+    add('pass', 'GA4 설치', `GTM 설정 안에서 GA4 측정 ID를 찾았어요: ${gtmGa4.join(', ')}`);
   } else if (hasGT) {
     add('warn', 'GA4 설치', `GA4 측정 ID(G-)는 없지만 Google 태그(${a.ids.googleTag.join(', ')})가 있어요. GA4가 이 태그에 연결되어 있을 수 있어요.`);
   } else if (hasGtm) {
@@ -690,13 +702,16 @@ async function handler(req, res) {
     const events = store.list();
     const checks = buildChecks(analysis, page, events, gtmResults);
 
+    // 화면의 '발견한 태그 ID'에는 GTM 안에서 찾은 GA4 ID도 함께 보여 줍니다.
+    const ids = { ...analysis.ids, ga4: [...new Set([...analysis.ids.ga4, ...gtmResults.flatMap((r) => r.ga4Ids || [])])] };
+
     res.status(200).json({
       input,
       finalUrl: page.finalUrl,
       status: page.status,
       title: extractTitle(page.html),
       redirects: page.redirects,
-      ids: analysis.ids,
+      ids,
       others: analysis.others,
       events,
       gtm: gtmResults,
