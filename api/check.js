@@ -11,12 +11,13 @@ const TIMEOUT_MS = 10000;          // 요청당 10초 제한
 const MAX_REDIRECTS = 5;
 const MAX_GTM = 3;                 // GTM 컨테이너는 최대 3개까지 분석
 
-// 같은 사이트 스크립트 파일 분석 설정
-const MAX_SCRIPT_FILES = 15;               // 최대 15개 파일
-const MAX_SCRIPT_BYTES = 1.5 * 1024 * 1024; // 파일당 1.5MB까지
-const SCRIPT_TIMEOUT_MS = 8000;            // 파일당 8초
-const SCRIPT_PHASE_MS = 15000;             // 스크립트 분석 전체 15초
-const SCRIPT_CONCURRENCY = 5;              // 동시에 5개씩
+// 같은 사이트(또는 같은 회사 파일 서버) 스크립트 파일 분석 설정
+const MAX_SCRIPT_FILES = 40;                 // 최대 40개 파일
+const MAX_SCRIPT_BYTES = 1.5 * 1024 * 1024;  // 파일당 1.5MB까지
+const MAX_SCRIPT_TOTAL = 12 * 1024 * 1024;   // 전체 12MB까지
+const SCRIPT_TIMEOUT_MS = 8000;              // 파일당 8초
+const SCRIPT_PHASE_MS = 20000;               // 스크립트 분석 전체 20초
+const SCRIPT_CONCURRENCY = 8;                // 동시에 8개씩
 
 // ---------- 공통 ----------
 
@@ -169,7 +170,12 @@ async function fetchPage(startUrl, opts) {
       const contentType = res.headers.get('content-type') || '';
       const buf = await readCapped(res, options.maxBytes);
       const html = decodeBody(buf, detectCharset(contentType, buf));
-      return { finalUrl: current.toString(), status: res.status, contentType, html, redirects };
+      const headers = {};
+      ['server', 'cf-mitigated', 'x-amzn-waf-action', 'x-iinfo', 'x-cdn'].forEach((k) => {
+        const v = res.headers.get(k);
+        if (v) headers[k] = v.toLowerCase();
+      });
+      return { finalUrl: current.toString(), status: res.status, contentType, html, redirects, headers, bytes: buf.length };
     } catch (e) {
       if (e.name === 'AbortError') throw userError('사이트 응답이 너무 늦어요(10초 초과).', 504);
       throw userError('페이지 내용을 읽지 못했어요.', 502);
@@ -347,7 +353,8 @@ function extractPageEvents(scriptText, store, base) {
     let name;
     let variable = false;
     if (nameVal.type === 'string') name = nameVal.value;
-    else if (nameVal.name) { name = '{{' + nameVal.name + '}}'; variable = true; }
+    // 스크립트 파일(압축된 라이브러리 코드)의 변수 이름은 의미가 없어서 건너뜁니다.
+    else if (nameVal.name && src.type !== 'script') { name = '{{' + nameVal.name + '}}'; variable = true; }
     else continue;
 
     let params = [];
@@ -655,6 +662,19 @@ function siteKey(hostname) {
 const SKIP_SCRIPT = /jquery|swiper|slick|lodash|polyfill|bootstrap|moment|chart\.|axios|(?:^|\/)(?:framework|webpack|polyfills)-[\w]+\.js/i;
 const PRIORITY_SCRIPT = /gtm|gtag|ga360|gautil|analytics?|[\/_.-]stats?[\/_.-]|tracking|tracker|datalayer|tagging|[\/_.-]ga[\/_.-]/i;
 
+// 'ssg.com' → 'ssg', 'kyobobook.co.kr' → 'kyobobook'
+function brandOf(site) {
+  return String(site || '').split('.')[0];
+}
+
+// 같은 사이트이거나, 같은 회사의 파일 서버(예: ssg.com ↔ sui.ssgcdn.com)인지 판단
+function isFirstParty(scriptHost, pageSite) {
+  const site = siteKey(scriptHost);
+  if (site === pageSite) return true;
+  const brand = brandOf(pageSite);
+  return brand.length >= 3 && brandOf(site).includes(brand);
+}
+
 function pickScripts(srcs, pageUrl) {
   const pageSite = siteKey(new URL(pageUrl).hostname);
   const seen = new Set();
@@ -663,7 +683,7 @@ function pickScripts(srcs, pageUrl) {
     let u;
     try { u = new URL(s, pageUrl); } catch (e) { return; }
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
-    if (siteKey(u.hostname) !== pageSite) return;          // 같은 사이트만
+    if (!isFirstParty(u.hostname, pageSite)) return;       // 같은 회사 파일만
     if (SKIP_SCRIPT.test(u.pathname)) return;               // 흔한 라이브러리는 제외
     const key = u.toString();
     if (seen.has(key)) return;
@@ -688,18 +708,23 @@ async function scanScripts(srcs, pageUrl, store) {
   const gtmIds = new Set();
   const ga4Ids = new Set();
   const files = [];
+  const gtmFiles = new Set();
   const deadline = Date.now() + SCRIPT_PHASE_MS;
   let next = 0;
+  let totalBytes = 0;
 
   async function worker() {
-    while (next < picked.length && Date.now() < deadline) {
+    while (next < picked.length && Date.now() < deadline && totalBytes < MAX_SCRIPT_TOTAL) {
       const url = picked[next++];
       const name = fileName(url);
       try {
         const res = await fetchPage(url, { timeoutMs: SCRIPT_TIMEOUT_MS, maxBytes: MAX_SCRIPT_BYTES });
+        totalBytes += res.bytes || 0;
         if (res.status !== 200) { files.push({ name, ok: false, events: 0 }); continue; }
         const text = res.html;
-        (text.match(/\bGTM-[A-Z0-9]{4,12}\b/g) || []).forEach((id) => gtmIds.add(id));
+        const foundGtm = text.match(/\bGTM-[A-Z0-9]{4,12}\b/g) || [];
+        foundGtm.forEach((id) => gtmIds.add(id));
+        if (foundGtm.length) gtmFiles.add(name);
         if (/gtag|googletagmanager|google-analytics|measurement_?id/i.test(text)) {
           (text.match(/\bG-[A-Z0-9]{8,12}\b/g) || []).forEach((id) => ga4Ids.add(id));
         }
@@ -721,6 +746,7 @@ async function scanScripts(srcs, pageUrl, store) {
     failed: files.filter((f) => !f.ok).length,
     skipped: total - files.length,
     withEvents: files.filter((f) => f.events > 0).map((f) => f.name),
+    gtmFiles: [...gtmFiles],
     gtmIds: [...gtmIds],
     ga4Ids: [...ga4Ids],
   };
@@ -774,11 +800,12 @@ function buildChecks(a, page, events, gtmResults, scriptResult) {
   // 스크립트 파일 분석
   if (scriptResult && scriptResult.total > 0) {
     const s = scriptResult;
-    let detail = `같은 사이트의 스크립트 파일 ${s.total}개 중 ${s.scanned}개를 확인했어요.`;
+    let detail = `같은 회사의 스크립트 파일 ${s.total}개 중 ${s.scanned}개를 확인했어요.`;
+    if (s.gtmFiles && s.gtmFiles.length) detail += ` GTM ID가 들어 있는 파일: ${s.gtmFiles.join(', ')}.`;
     if (s.withEvents.length) detail += ` 이벤트가 들어 있는 파일: ${s.withEvents.join(', ')}`;
-    else detail += ' 이벤트 코드는 찾지 못했어요.';
-    if (s.skipped > 0) detail += ` (시간·개수 제한으로 ${s.skipped}개는 확인하지 못했어요)`;
-    add(s.withEvents.length ? 'pass' : 'info', '스크립트 파일 분석', detail);
+    else detail += ' 파일 안에 직접 적힌 이벤트 코드는 없었어요.';
+    if (s.skipped > 0) detail += ` (시간·용량 제한으로 ${s.skipped}개는 확인하지 못했어요)`;
+    add(s.withEvents.length || (s.gtmFiles && s.gtmFiles.length) ? 'pass' : 'info', '스크립트 파일 분석', detail);
   }
 
   // GTM 설정 분석
@@ -847,6 +874,38 @@ function buildChecks(a, page, events, gtmResults, scriptResult) {
   return checks;
 }
 
+// ---------- 보안 장치(봇 차단) 화면 감지 ----------
+// 실제 페이지 대신 '보안 확인' 또는 '접근 거부' 화면을 받았는지 판단합니다.
+function detectBlock(page) {
+  const h = page.headers || {};
+  const html = (page.html || '').slice(0, 300000);
+  const title = extractTitle(html).toLowerCase();
+  const small = html.length < 60000;
+
+  if (h['cf-mitigated'] === 'challenge'
+    || /just a moment|attention required! \| cloudflare/.test(title)
+    || /_cf_chl_opt|cf-browser-verification|enable javascript and cookies to continue/i.test(html)) {
+    return { provider: 'Cloudflare', reason: '보안 확인(사람인지 확인) 화면' };
+  }
+  if (h['x-amzn-waf-action'] || /aws-waf-token|awswafintegration|awswaf\.com/i.test(html) && small) {
+    return { provider: 'AWS WAF', reason: '보안 확인 화면' };
+  }
+  if (/_incapsula_resource|incapsula incident|pardon our interruption/i.test(html) || h['x-iinfo']) {
+    if (small || page.status >= 400) return { provider: 'Imperva', reason: '보안 확인 화면' };
+  }
+  if (/errors\.edgesuite\.net|reference #\d+\.[0-9a-f]+/i.test(html) && /access denied/i.test(html)) {
+    return { provider: 'Akamai', reason: '접근 거부 화면' };
+  }
+  if (small && (/captcha|robot|로봇|자동입력|보안 문자/.test(title) || /g-recaptcha|h-captcha|hcaptcha\.com/i.test(html) && !/<form[^>]*login/i.test(html))) {
+    return { provider: '', reason: '자동 입력 방지(CAPTCHA) 화면' };
+  }
+  if ([401, 403, 406, 429, 503].includes(page.status)) {
+    const p = /cloudflare/.test(h.server || '') ? 'Cloudflare' : /akamai/.test(h.server || '') ? 'Akamai' : '';
+    return { provider: p, reason: `접근 거부 응답(${page.status})` };
+  }
+  return null;
+}
+
 function extractTitle(html) {
   const m = /<title[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html);
   if (!m) return '';
@@ -879,6 +938,20 @@ async function handler(req, res) {
   try {
     const input = normalizeInput(req.query && req.query.url);
     const page = await fetchPage(input);
+
+    // 보안 장치가 막은 경우: 'GA 없음'으로 잘못 판단하지 않도록 따로 안내
+    const block = detectBlock(page);
+    if (block) {
+      res.status(200).json({
+        input,
+        finalUrl: page.finalUrl,
+        status: page.status,
+        title: extractTitle(page.html),
+        blocked: block,
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
 
     const store = createEventStore();
     const analysis = analyzeHtml(page.html, store);
@@ -928,3 +1001,5 @@ module.exports.normalizeInput = normalizeInput;
 module.exports.extractPageEvents = extractPageEvents;
 module.exports.pickScripts = pickScripts;
 module.exports.siteKey = siteKey;
+module.exports.isFirstParty = isFirstParty;
+module.exports.detectBlock = detectBlock;
