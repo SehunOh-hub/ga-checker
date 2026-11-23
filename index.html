@@ -178,6 +178,7 @@
     }
     .badge.page { background: #e7f6ec; color: #1a7f37; }
     .badge.gtm { background: #eaf1ff; color: #1d4ed8; }
+    .badge.script { background: #f3e8ff; color: #7e22ce; }
     .empty-row { text-align: center; color: #6b7280; padding: 28px 14px; font-size: 14px; }
 
     /* 설치 점검 */
@@ -248,7 +249,7 @@
       <input type="text" id="url" placeholder="예: https://www.example.com" autocomplete="off" spellcheck="false">
       <button type="submit" class="btn-primary" id="btn">점검하기</button>
     </form>
-    <p class="hint">공개된 웹페이지 코드와 GTM 설정 파일만 확인해요. 사이트의 방문자 수 같은 GA 데이터는 볼 수 없어요.</p>
+    <p class="hint">공개된 웹페이지 코드, 같은 사이트의 스크립트 파일, GTM 설정 파일만 확인해요. 사이트의 방문자 수 같은 GA 데이터는 볼 수 없어요.</p>
 
     <div id="message" class="message hidden"></div>
 
@@ -273,7 +274,7 @@
         <div class="section-head">
           <div>
             <h2>발견한 이벤트</h2>
-            <div class="sub">페이지 코드와 GTM 설정에서 찾은 GA4 이벤트예요</div>
+            <div class="sub">페이지 코드, 스크립트 파일, GTM 설정에서 찾은 이벤트예요</div>
           </div>
         </div>
         <div class="card">
@@ -323,7 +324,8 @@
       <ul>
         <li>GA4가 자동으로 수집하는 이벤트(session_start, first_visit 등)</li>
         <li>GA4 관리 화면의 '이벤트 생성/수정' 기능으로 만든 이벤트</li>
-        <li>사이트의 별도 자바스크립트 파일 안에만 있는 이벤트. 실제 전송 여부는 크롬 개발자 도구(Network 탭에서 collect 검색)로 확인하세요.</li>
+        <li>같은 사이트의 스크립트 파일은 최대 15개까지만 확인해요. 다른 업체의 파일이나, 화면이 동작하면서 나중에 불러오는 파일 안의 이벤트는 놓칠 수 있어요.</li>
+        <li>코드에 적혀 있다고 해서 실제로 전송되는 것은 아니에요. 실제 전송 여부는 크롬 개발자 도구(Network 탭에서 collect 검색)로 확인하세요.</li>
       </ul>
     </div>
   </main>
@@ -357,7 +359,15 @@
 
     function sourceLabel(s) {
       if (s.type === 'gtm') return s.id || 'GTM';
-      return s.via === 'dataLayer' ? '페이지 코드 · dataLayer' : '페이지 코드 · gtag';
+      if (s.type === 'script') return s.id || '스크립트 파일';
+      return '페이지 코드 · ' + (s.via || 'gtag');
+    }
+
+    var VIA_TEXT = { gtag: 'gtag 이벤트 코드', dataLayer: 'dataLayer.push 코드', event_name: 'event_name 값' };
+    function sourceTitle(s) {
+      if (s.type === 'gtm') return 'GTM 설정의 GA4 이벤트 태그';
+      var where = s.type === 'script' ? '스크립트 파일 ' + (s.id || '') : '페이지 코드';
+      return where + '의 ' + (VIA_TEXT[s.via] || '코드');
     }
 
     function filteredEvents() {
@@ -373,7 +383,7 @@
     function renderTabs() {
       var events = state.data.events;
       var count = function (t) { return events.filter(function (ev) { return ev.sources.some(function (s) { return s.type === t; }); }).length; };
-      var tabs = [['all', '전체', events.length], ['page', '페이지 코드', count('page')], ['gtm', 'GTM', count('gtm')]];
+      var tabs = [['all', '전체', events.length], ['page', '페이지 코드', count('page')], ['script', '스크립트 파일', count('script')], ['gtm', 'GTM', count('gtm')]];
       var tabsEl = document.getElementById('tabs');
       tabsEl.innerHTML = '';
       tabs.forEach(function (t) {
@@ -401,7 +411,14 @@
 
         var tdName = el('td');
         tdName.appendChild(el('div', 'ev-name mono' + (ev.variable ? ' variable' : ''), ev.name));
-        if (ev.variable) tdName.appendChild(el('div', 'ev-note', '이름이 변수로 설정되어 있어요'));
+        if (ev.variable) {
+          var hasEventNameCode = /event_name/.test(ev.name) && state.data.events.some(function (x) {
+            return x.sources.some(function (s) { return s.via === 'event_name'; });
+          });
+          tdName.appendChild(el('div', 'ev-note', hasEventNameCode
+            ? '이름이 변수예요. 코드에서 찾은 event_name 값들이 이 태그의 실제 이벤트 이름이 돼요'
+            : '이름이 변수로 설정되어 있어요'));
+        }
         tr.appendChild(tdName);
 
         var tdParams = el('td');
@@ -416,7 +433,11 @@
 
         var tdSrc = el('td');
         var badges = el('div', 'badges');
-        ev.sources.forEach(function (s) { badges.appendChild(el('span', 'badge ' + s.type, sourceLabel(s))); });
+        ev.sources.forEach(function (s) {
+          var b = el('span', 'badge ' + s.type, sourceLabel(s));
+          b.title = sourceTitle(s);
+          badges.appendChild(b);
+        });
         tdSrc.appendChild(badges);
         tr.appendChild(tdSrc);
 
@@ -515,7 +536,7 @@
       btn.disabled = true;
       btn.textContent = '점검 중…';
       result.className = 'hidden';
-      showMessage('loading', '페이지와 GTM 설정을 불러와 점검하고 있어요. 최대 15초 정도 걸릴 수 있어요.');
+      showMessage('loading', '페이지, 스크립트 파일, GTM 설정을 불러와 점검하고 있어요. 최대 30초 정도 걸릴 수 있어요.');
 
       fetch('/api/check?url=' + encodeURIComponent(url))
         .then(function (res) {
