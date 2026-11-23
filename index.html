@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GA 이벤트 점검 도구</title>
+  <meta name="robots" content="noindex, nofollow">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+      background: #f6f7f9;
+      color: #1f2328;
+      line-height: 1.6;
+    }
+    header {
+      background: #111827;
+      color: #fff;
+      padding: 44px 20px 36px;
+      text-align: center;
+    }
+    header h1 { font-size: 26px; margin-bottom: 6px; }
+    header p { color: #c9ced6; font-size: 15px; }
+    main { max-width: 920px; margin: 0 auto; padding: 28px 20px 60px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* 입력 */
+    form {
+      display: flex;
+      gap: 8px;
+      background: #fff;
+      border: 1px solid #e3e6ea;
+      border-radius: 12px;
+      padding: 10px;
+    }
+    form input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      outline: none;
+      font-size: 16px;
+      padding: 8px 10px;
+      background: transparent;
+    }
+    .btn-primary {
+      border: none;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      border-radius: 8px;
+      padding: 10px 20px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-primary:disabled { background: #93b0ef; cursor: wait; }
+    .hint { font-size: 13px; color: #6b7280; margin: 10px 4px 0; }
+
+    .message { margin-top: 20px; padding: 14px 16px; border-radius: 10px; font-size: 14px; }
+    .message.error { background: #fdecec; color: #a4262c; border: 1px solid #f5c2c2; }
+    .message.loading { background: #eef3ff; color: #1e40af; border: 1px solid #c8d7fb; }
+
+    .section { margin-top: 28px; }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .section h2 { font-size: 18px; }
+    .section .sub { font-size: 13px; color: #6b7280; }
+    .card {
+      background: #fff;
+      border: 1px solid #e3e6ea;
+      border-radius: 12px;
+    }
+
+    /* 요약 */
+    .summary { padding: 20px 22px; display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+    .site-title { font-weight: 700; font-size: 17px; word-break: break-all; }
+    .site-url { font-size: 13px; color: #6b7280; word-break: break-all; margin-top: 2px; }
+    .stats { display: flex; gap: 10px; }
+    .stat {
+      min-width: 92px;
+      text-align: center;
+      background: #f6f7f9;
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat .num { font-size: 24px; font-weight: 700; line-height: 1.2; }
+    .stat .label { font-size: 12px; color: #6b7280; }
+    .stat.highlight { background: #eaf1ff; }
+    .stat.highlight .num { color: #1d4ed8; }
+
+    /* 이벤트 표 도구줄 */
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 14px;
+      border-bottom: 1px solid #eceef1;
+      flex-wrap: wrap;
+    }
+    .tabs { display: flex; gap: 6px; }
+    .tab {
+      border: 1px solid #d0d5dc;
+      background: #fff;
+      border-radius: 999px;
+      padding: 5px 14px;
+      font-size: 13px;
+      cursor: pointer;
+      color: #374151;
+    }
+    .tab.active { background: #111827; border-color: #111827; color: #fff; }
+    .tools { display: flex; gap: 8px; align-items: center; }
+    .search {
+      border: 1px solid #d0d5dc;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 13px;
+      width: 200px;
+      outline: none;
+    }
+    .search:focus { border-color: #2563eb; }
+    .btn-line {
+      border: 1px solid #d0d5dc;
+      background: #fff;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn-line:hover { background: #f1f3f5; }
+
+    /* 이벤트 표 */
+    table { width: 100%; border-collapse: collapse; }
+    th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 600;
+      color: #6b7280;
+      background: #fafbfc;
+      padding: 10px 14px;
+      border-bottom: 1px solid #eceef1;
+    }
+    td {
+      padding: 12px 14px;
+      border-bottom: 1px solid #f0f2f4;
+      vertical-align: top;
+      font-size: 14px;
+    }
+    tr:last-child td { border-bottom: none; }
+    .col-name { width: 26%; }
+    .col-source { width: 24%; }
+    .ev-name { font-weight: 700; font-size: 14px; word-break: break-all; }
+    .ev-name.variable { color: #9a5b00; font-weight: 600; }
+    .ev-note { font-size: 12px; color: #9a5b00; margin-top: 2px; }
+    .params { display: flex; gap: 5px; flex-wrap: wrap; }
+    .param {
+      font-size: 12.5px;
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 5px;
+      padding: 1px 7px;
+    }
+    .no-param { font-size: 13px; color: #9ca3af; }
+    .badges { display: flex; gap: 5px; flex-wrap: wrap; }
+    .badge {
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 5px;
+      padding: 2px 8px;
+      white-space: nowrap;
+    }
+    .badge.page { background: #e7f6ec; color: #1a7f37; }
+    .badge.gtm { background: #eaf1ff; color: #1d4ed8; }
+    .empty-row { text-align: center; color: #6b7280; padding: 28px 14px; font-size: 14px; }
+
+    /* 설치 점검 */
+    .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 10px; }
+    .check { display: flex; gap: 10px; padding: 12px 14px; }
+    .icon {
+      flex-shrink: 0;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 12px;
+      margin-top: 1px;
+    }
+    .icon.pass { background: #e7f6ec; color: #1a7f37; }
+    .icon.warn { background: #fff4e0; color: #9a5b00; }
+    .icon.fail { background: #fdecec; color: #a4262c; }
+    .icon.info { background: #eef1f5; color: #4b5563; }
+    .check .title { font-weight: 700; font-size: 14px; }
+    .check .detail { font-size: 13px; color: #4b5563; word-break: break-word; }
+
+    /* 태그·도구 */
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .box { padding: 14px 16px; }
+    .box h3 { font-size: 14px; margin-bottom: 8px; }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chip {
+      font-size: 13px;
+      background: #fff;
+      border: 1px solid #d0d5dc;
+      border-radius: 6px;
+      padding: 2px 8px;
+    }
+    .chip .kind { color: #6b7280; margin-right: 6px; }
+    .empty { font-size: 13px; color: #6b7280; }
+
+    .note {
+      margin-top: 28px;
+      font-size: 13px;
+      color: #6b7280;
+      background: #fff;
+      border: 1px dashed #d0d5dc;
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .note ul { padding-left: 18px; margin-top: 4px; }
+    .hidden { display: none !important; }
+    footer { text-align: center; font-size: 13px; color: #8a919b; padding: 24px; }
+
+    @media (max-width: 680px) {
+      .row2 { grid-template-columns: 1fr; }
+      .search { width: 140px; }
+      .col-source { width: auto; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>GA 이벤트 점검 도구</h1>
+    <p>URL을 넣으면 GA4 설치 상태와 설정된 이벤트·매개변수를 찾아 드려요</p>
+  </header>
+
+  <main>
+    <form id="form">
+      <input type="text" id="url" placeholder="예: https://www.example.com" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn-primary" id="btn">점검하기</button>
+    </form>
+    <p class="hint">공개된 웹페이지 코드와 GTM 설정 파일만 확인해요. 사이트의 방문자 수 같은 GA 데이터는 볼 수 없어요.</p>
+
+    <div id="message" class="message hidden"></div>
+
+    <div id="result" class="hidden">
+      <!-- 요약 -->
+      <div class="section">
+        <div class="card summary">
+          <div>
+            <div class="site-title" id="siteTitle"></div>
+            <div class="site-url" id="siteUrl"></div>
+          </div>
+          <div class="stats">
+            <div class="stat highlight"><div class="num" id="statEvents">0</div><div class="label">이벤트</div></div>
+            <div class="stat highlight"><div class="num" id="statParams">0</div><div class="label">매개변수</div></div>
+            <div class="stat"><div class="num" id="statIssues">0</div><div class="label">확인 필요</div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 이벤트 -->
+      <div class="section">
+        <div class="section-head">
+          <div>
+            <h2>발견한 이벤트</h2>
+            <div class="sub">페이지 코드와 GTM 설정에서 찾은 GA4 이벤트예요</div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="toolbar">
+            <div class="tabs" id="tabs"></div>
+            <div class="tools">
+              <input type="text" class="search" id="search" placeholder="이벤트·매개변수 검색">
+              <button type="button" class="btn-line" id="csvBtn">CSV 다운로드</button>
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th class="col-name">이벤트 이름</th>
+                <th>매개변수</th>
+                <th class="col-source">찾은 곳</th>
+              </tr>
+            </thead>
+            <tbody id="eventRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 설치 점검 -->
+      <div class="section">
+        <div class="section-head"><h2>설치 점검</h2></div>
+        <div class="checks" id="checks"></div>
+      </div>
+
+      <!-- 태그 ID · 기타 도구 -->
+      <div class="section">
+        <div class="row2">
+          <div class="card box">
+            <h3>발견한 태그 ID</h3>
+            <div class="chips" id="ids"></div>
+          </div>
+          <div class="card box">
+            <h3>함께 설치된 분석·광고 도구</h3>
+            <div class="chips" id="others"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="note">
+      <strong>이 도구로 찾을 수 없는 이벤트</strong>
+      <ul>
+        <li>GA4가 자동으로 수집하는 이벤트(session_start, first_visit 등)</li>
+        <li>GA4 관리 화면의 '이벤트 생성/수정' 기능으로 만든 이벤트</li>
+        <li>사이트의 별도 자바스크립트 파일 안에만 있는 이벤트. 실제 전송 여부는 크롬 개발자 도구(Network 탭에서 collect 검색)로 확인하세요.</li>
+      </ul>
+    </div>
+  </main>
+
+  <footer>GA 이벤트 점검 도구 · 연습용 프로젝트</footer>
+
+  <script>
+    var form = document.getElementById('form');
+    var input = document.getElementById('url');
+    var btn = document.getElementById('btn');
+    var message = document.getElementById('message');
+    var result = document.getElementById('result');
+
+    var ICONS = { pass: '✓', warn: '!', fail: '✕', info: 'i' };
+    var ID_KINDS = [['ga4', 'GA4'], ['googleTag', 'Google 태그'], ['gtm', 'GTM'], ['ads', 'Google Ads']];
+
+    var state = { data: null, filter: 'all', query: '' };
+
+    function el(tag, className, text) {
+      var e = document.createElement(tag);
+      if (className) e.className = className;
+      if (text !== undefined) e.textContent = text;
+      return e;
+    }
+
+    function showMessage(type, text) {
+      message.className = 'message ' + type;
+      message.textContent = text;
+    }
+    function hideMessage() { message.className = 'message hidden'; }
+
+    function sourceLabel(s) {
+      if (s.type === 'gtm') return s.id || 'GTM';
+      return s.via === 'dataLayer' ? '페이지 코드 · dataLayer' : '페이지 코드 · gtag';
+    }
+
+    function filteredEvents() {
+      var q = state.query.toLowerCase();
+      return state.data.events.filter(function (ev) {
+        if (state.filter !== 'all' && !ev.sources.some(function (s) { return s.type === state.filter; })) return false;
+        if (!q) return true;
+        if (ev.name.toLowerCase().indexOf(q) !== -1) return true;
+        return ev.params.some(function (p) { return p.toLowerCase().indexOf(q) !== -1; });
+      });
+    }
+
+    function renderTabs() {
+      var events = state.data.events;
+      var count = function (t) { return events.filter(function (ev) { return ev.sources.some(function (s) { return s.type === t; }); }).length; };
+      var tabs = [['all', '전체', events.length], ['page', '페이지 코드', count('page')], ['gtm', 'GTM', count('gtm')]];
+      var tabsEl = document.getElementById('tabs');
+      tabsEl.innerHTML = '';
+      tabs.forEach(function (t) {
+        var b = el('button', 'tab' + (state.filter === t[0] ? ' active' : ''), t[1] + ' ' + t[2]);
+        b.type = 'button';
+        b.addEventListener('click', function () { state.filter = t[0]; renderTabs(); renderEvents(); });
+        tabsEl.appendChild(b);
+      });
+    }
+
+    function renderEvents() {
+      var rows = document.getElementById('eventRows');
+      rows.innerHTML = '';
+      var list = filteredEvents();
+      if (!list.length) {
+        var tr = el('tr');
+        var td = el('td', 'empty-row', state.data.events.length ? '조건에 맞는 이벤트가 없어요.' : '이벤트를 찾지 못했어요. GA4 자동 수집 이벤트만 쓰는 사이트일 수 있어요.');
+        td.colSpan = 3;
+        tr.appendChild(td);
+        rows.appendChild(tr);
+        return;
+      }
+      list.forEach(function (ev) {
+        var tr = el('tr');
+
+        var tdName = el('td');
+        tdName.appendChild(el('div', 'ev-name mono' + (ev.variable ? ' variable' : ''), ev.name));
+        if (ev.variable) tdName.appendChild(el('div', 'ev-note', '이름이 변수로 설정되어 있어요'));
+        tr.appendChild(tdName);
+
+        var tdParams = el('td');
+        if (ev.params.length) {
+          var wrap = el('div', 'params');
+          ev.params.forEach(function (p) { wrap.appendChild(el('span', 'param mono', p)); });
+          tdParams.appendChild(wrap);
+        } else {
+          tdParams.appendChild(el('span', 'no-param', '매개변수 없음'));
+        }
+        tr.appendChild(tdParams);
+
+        var tdSrc = el('td');
+        var badges = el('div', 'badges');
+        ev.sources.forEach(function (s) { badges.appendChild(el('span', 'badge ' + s.type, sourceLabel(s))); });
+        tdSrc.appendChild(badges);
+        tr.appendChild(tdSrc);
+
+        rows.appendChild(tr);
+      });
+    }
+
+    function render(data) {
+      state.data = data;
+      state.filter = 'all';
+      state.query = '';
+      document.getElementById('search').value = '';
+
+      document.getElementById('siteTitle').textContent = data.title || '(페이지 제목 없음)';
+      document.getElementById('siteUrl').textContent =
+        data.finalUrl !== data.input ? data.input + '  →  ' + data.finalUrl : data.finalUrl;
+
+      var paramSet = {};
+      data.events.forEach(function (ev) { ev.params.forEach(function (p) { paramSet[p] = true; }); });
+      document.getElementById('statEvents').textContent = data.events.length;
+      document.getElementById('statParams').textContent = Object.keys(paramSet).length;
+      document.getElementById('statIssues').textContent =
+        data.checks.filter(function (c) { return c.status === 'warn' || c.status === 'fail'; }).length;
+
+      renderTabs();
+      renderEvents();
+
+      var checksEl = document.getElementById('checks');
+      checksEl.innerHTML = '';
+      data.checks.forEach(function (c) {
+        var row = el('div', 'card check');
+        row.appendChild(el('div', 'icon ' + c.status, ICONS[c.status]));
+        var body = el('div');
+        body.appendChild(el('div', 'title', c.title));
+        body.appendChild(el('div', 'detail', c.detail));
+        row.appendChild(body);
+        checksEl.appendChild(row);
+      });
+
+      var idsEl = document.getElementById('ids');
+      idsEl.innerHTML = '';
+      var anyId = false;
+      ID_KINDS.forEach(function (pair) {
+        (data.ids[pair[0]] || []).forEach(function (id) {
+          anyId = true;
+          var chip = el('span', 'chip mono');
+          chip.appendChild(el('span', 'kind', pair[1]));
+          chip.appendChild(document.createTextNode(id));
+          idsEl.appendChild(chip);
+        });
+      });
+      if (!anyId) idsEl.appendChild(el('span', 'empty', '발견한 태그 ID가 없어요.'));
+
+      var othersEl = document.getElementById('others');
+      othersEl.innerHTML = '';
+      if (data.others && data.others.length) {
+        data.others.forEach(function (n) { othersEl.appendChild(el('span', 'chip', n)); });
+      } else {
+        othersEl.appendChild(el('span', 'empty', '발견하지 못했어요.'));
+      }
+
+      result.className = '';
+    }
+
+    document.getElementById('search').addEventListener('input', function (e) {
+      state.query = e.target.value.trim();
+      renderEvents();
+    });
+
+    document.getElementById('csvBtn').addEventListener('click', function () {
+      if (!state.data) return;
+      var esc = function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; };
+      var lines = [['이벤트 이름', '매개변수', '찾은 곳'].map(esc).join(',')];
+      filteredEvents().forEach(function (ev) {
+        lines.push([ev.name, ev.params.join(', '), ev.sources.map(sourceLabel).join(', ')].map(esc).join(','));
+      });
+      var blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+      var a = document.createElement('a');
+      var host = '';
+      try { host = new URL(state.data.finalUrl).hostname; } catch (e) {}
+      a.href = URL.createObjectURL(blob);
+      a.download = 'ga-events' + (host ? '-' + host : '') + '.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    });
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var url = input.value.trim();
+      if (!url) { showMessage('error', '점검할 URL을 입력해 주세요.'); return; }
+      if (location.protocol === 'file:') {
+        showMessage('error', '이 도구는 버셀에 배포한 뒤에 작동해요. 내 컴퓨터에서 파일을 직접 열면 점검 기능을 쓸 수 없어요.');
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = '점검 중…';
+      result.className = 'hidden';
+      showMessage('loading', '페이지와 GTM 설정을 불러와 점검하고 있어요. 최대 15초 정도 걸릴 수 있어요.');
+
+      fetch('/api/check?url=' + encodeURIComponent(url))
+        .then(function (res) {
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (!res.ok) throw new Error(data.error || '점검에 실패했어요. 잠시 후 다시 시도해 주세요.');
+            return data;
+          });
+        })
+        .then(function (data) { hideMessage(); render(data); })
+        .catch(function (err) { showMessage('error', err.message || '점검에 실패했어요.'); })
+        .finally(function () { btn.disabled = false; btn.textContent = '점검하기'; });
+    });
+  </script>
+</body>
+</html>
