@@ -11,6 +11,13 @@ const TIMEOUT_MS = 10000;          // 요청당 10초 제한
 const MAX_REDIRECTS = 5;
 const MAX_GTM = 3;                 // GTM 컨테이너는 최대 3개까지 분석
 
+// 같은 사이트 스크립트 파일 분석 설정
+const MAX_SCRIPT_FILES = 15;               // 최대 15개 파일
+const MAX_SCRIPT_BYTES = 1.5 * 1024 * 1024; // 파일당 1.5MB까지
+const SCRIPT_TIMEOUT_MS = 8000;            // 파일당 8초
+const SCRIPT_PHASE_MS = 15000;             // 스크립트 분석 전체 15초
+const SCRIPT_CONCURRENCY = 5;              // 동시에 5개씩
+
 // ---------- 공통 ----------
 
 function userError(message, status = 400) {
@@ -83,7 +90,8 @@ async function assertPublicUrl(u) {
 
 // ---------- 페이지 가져오기 ----------
 
-async function readCapped(res) {
+async function readCapped(res, cap) {
+  const limit = cap || MAX_BYTES;
   if (!res.body) return Buffer.alloc(0);
   const reader = res.body.getReader();
   const chunks = [];
@@ -92,8 +100,8 @@ async function readCapped(res) {
     const { done, value } = await reader.read();
     if (done) break;
     const buf = Buffer.from(value);
-    if (total + buf.length > MAX_BYTES) {
-      chunks.push(buf.subarray(0, MAX_BYTES - total));
+    if (total + buf.length > limit) {
+      chunks.push(buf.subarray(0, limit - total));
       try { await reader.cancel(); } catch (e) {}
       break;
     }
@@ -120,7 +128,9 @@ function decodeBody(buf, charset) {
   }
 }
 
-async function fetchPage(startUrl) {
+async function fetchPage(startUrl, opts) {
+  const options = opts || {};
+  const timeoutMs = options.timeoutMs || TIMEOUT_MS;
   let current = new URL(startUrl);
   const redirects = [];
 
@@ -128,7 +138,7 @@ async function fetchPage(startUrl) {
     await assertPublicUrl(current);
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     let res;
     try {
       res = await fetch(current.toString(), {
@@ -157,7 +167,7 @@ async function fetchPage(startUrl) {
 
     try {
       const contentType = res.headers.get('content-type') || '';
-      const buf = await readCapped(res);
+      const buf = await readCapped(res, options.maxBytes);
       const html = decodeBody(buf, detectCharset(contentType, buf));
       return { finalUrl: current.toString(), status: res.status, contentType, html, redirects };
     } catch (e) {
@@ -172,6 +182,20 @@ async function fetchPage(startUrl) {
 
 // ---------- 코드 해석 도우미 ----------
 
+// 주석(// ... 또는 /* ... */)이면 주석 끝 위치를, 아니면 -1을 돌려줍니다.
+function skipComment(text, i) {
+  if (text[i] !== '/') return -1;
+  if (text[i + 1] === '/') {
+    const nl = text.indexOf('\n', i + 2);
+    return nl === -1 ? text.length : nl;
+  }
+  if (text[i + 1] === '*') {
+    const end = text.indexOf('*/', i + 2);
+    return end === -1 ? text.length : end + 1;
+  }
+  return -1;
+}
+
 // text[openIdx]의 { 또는 [ 와 짝이 맞는 닫는 괄호 위치를 찾습니다.
 function findMatching(text, openIdx, maxLen) {
   const limit = Math.min(text.length, openIdx + (maxLen || text.length));
@@ -183,6 +207,10 @@ function findMatching(text, openIdx, maxLen) {
       if (ch === '\\') { i++; continue; }
       if (ch === quote) quote = null;
       continue;
+    }
+    if (ch === '/') {
+      const c = skipComment(text, i);
+      if (c !== -1) { i = c; continue; }
     }
     if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
     if (ch === '{' || ch === '[') depth++;
@@ -197,7 +225,8 @@ function findMatching(text, openIdx, maxLen) {
 // 객체 리터럴 { ... } 의 가장 바깥 키 목록을 돌려줍니다.
 function topLevelKeys(objText) {
   const keys = [];
-  const keyRe = /\s*(?:"([^"\\]+)"|'([^'\\]+)'|([A-Za-z_$][\w$]*))\s*:/y;
+  // 키 앞의 공백과 주석은 건너뜁니다.
+  const keyRe = /(?:\s|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:"([^"\\]+)"|'([^'\\]+)'|([A-Za-z_$][\w$]*))\s*:/y;
   let depth = 0;
   let quote = null;
   for (let i = 0; i < objText.length; i++) {
@@ -206,6 +235,10 @@ function topLevelKeys(objText) {
       if (ch === '\\') { i++; continue; }
       if (ch === quote) quote = null;
       continue;
+    }
+    if (ch === '/') {
+      const c = skipComment(objText, i);
+      if (c !== -1) { i = c; continue; }
     }
     if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
@@ -268,10 +301,44 @@ function createEventStore() {
   };
 }
 
-const IGNORE_DL_KEYS = new Set(['event', 'eventCallback', 'eventTimeout', 'ecommerce']);
+const IGNORE_DL_KEYS = new Set(['event', 'event_name', 'eventCallback', 'eventTimeout', 'ecommerce']);
 
-// 1) 페이지 코드(인라인 스크립트)에서 이벤트 찾기
-function extractPageEvents(scriptText, store) {
+// 객체 키 목록에서 매개변수 이름 만들기 (ecommerce 안쪽 키는 'ecommerce.키'로)
+function paramsFromKeys(objText, keys) {
+  const params = [];
+  keys.forEach((x) => {
+    if (x.key === 'ecommerce') {
+      const eco = readValue(objText, x.valueStart);
+      if (eco.type === 'object') topLevelKeys(eco.text).forEach((y) => params.push('ecommerce.' + y.key));
+    } else if (!IGNORE_DL_KEYS.has(x.key) && !/^gtm\./.test(x.key)) {
+      params.push(x.key);
+    }
+  });
+  return params;
+}
+
+// idx 위치를 감싸고 있는 가장 가까운 여는 중괄호 { 찾기
+function findEnclosingOpen(text, idx, maxBack) {
+  let depth = 0;
+  const stop = Math.max(0, idx - (maxBack || 20000));
+  for (let i = idx; i >= stop; i--) {
+    const ch = text[i];
+    if (ch === '}') depth++;
+    else if (ch === '{') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return -1;
+}
+
+// 1) 코드(페이지 안 스크립트 또는 스크립트 파일)에서 이벤트 찾기
+//    base: { type: 'page' } 또는 { type: 'script', id: '파일이름' }
+//    돌려주는 값: 찾은 이벤트 수
+function extractPageEvents(scriptText, store, base) {
+  const src = base || { type: 'page' };
+  let found = 0;
+
   // gtag('event', '이벤트명', { 매개변수 })
   const gtagRe = /gtag\(\s*(['"])event\1\s*,/g;
   let m;
@@ -290,7 +357,8 @@ function extractPageEvents(scriptText, store) {
       const obj = readValue(scriptText, k + 1);
       if (obj.type === 'object') params = topLevelKeys(obj.text).map((x) => x.key);
     }
-    store.add(name, params, { type: 'page', via: 'gtag' }, variable);
+    store.add(name, params, { ...src, via: 'gtag' }, variable);
+    found++;
   }
 
   // dataLayer.push({ event: '이벤트명', ... })
@@ -301,6 +369,8 @@ function extractPageEvents(scriptText, store) {
     if (end === -1) continue;
     const objText = scriptText.slice(openIdx, end + 1);
     const keys = topLevelKeys(objText);
+    // event_name이 함께 있으면 아래 event_name 규칙이 처리해요
+    if (keys.some((x) => x.key === 'event_name')) continue;
     const evKey = keys.find((x) => x.key === 'event');
     if (!evKey) continue;
     const nameVal = readValue(objText, evKey.valueStart);
@@ -308,17 +378,30 @@ function extractPageEvents(scriptText, store) {
     const name = nameVal.value;
     if (!name || /^gtm\./.test(name)) continue;
 
-    const params = [];
-    keys.forEach((x) => {
-      if (x.key === 'ecommerce') {
-        const eco = readValue(objText, x.valueStart);
-        if (eco.type === 'object') topLevelKeys(eco.text).forEach((y) => params.push('ecommerce.' + y.key));
-      } else if (!IGNORE_DL_KEYS.has(x.key) && !/^gtm\./.test(x.key)) {
-        params.push(x.key);
-      }
-    });
-    store.add(name, params, { type: 'page', via: 'dataLayer' }, false);
+    store.add(name, paramsFromKeys(objText, keys), { ...src, via: 'dataLayer' }, false);
+    found++;
   }
+
+  // { event_name: '이벤트명', ... }
+  // 여러 이벤트를 하나의 GTM 태그로 보내는 사이트(이벤트 이름 = dataLayer의 event_name)에서 쓰는 방식
+  const enRe = /['"]?\bevent_name['"]?\s*:\s*(['"])([A-Za-z][\w.-]{0,79})\1/g;
+  while ((m = enRe.exec(scriptText))) {
+    const name = m[2];
+    const openIdx = findEnclosingOpen(scriptText, m.index);
+    let params = [];
+    if (openIdx !== -1) {
+      const end = findMatching(scriptText, openIdx, 50000);
+      if (end !== -1 && end > m.index) {
+        const objText = scriptText.slice(openIdx, end + 1);
+        const keys = topLevelKeys(objText);
+        if (keys.some((x) => x.key === 'event_name')) params = paramsFromKeys(objText, keys);
+      }
+    }
+    store.add(name, params, { ...src, via: 'event_name' }, false);
+    found++;
+  }
+
+  return found;
 }
 
 // 2) GTM 설정 파일에서 GA4 이벤트 태그 찾기
@@ -516,7 +599,7 @@ function analyzeHtml(html, store) {
       (c.match(/\bG-[A-Z0-9]{6,12}\b/g) || []).forEach(classify);
     }
 
-    if (/gtag\(|dataLayer/.test(c)) extractPageEvents(c, store);
+    if (/gtag\(|dataLayer|event_name/.test(c)) extractPageEvents(c, store, { type: 'page' });
   }
 
   const nsRe = /googletagmanager\.com\/ns\.html\?id=(GTM-[A-Z0-9]+)/gi;
@@ -552,6 +635,94 @@ function analyzeHtml(html, store) {
     configCounts,
     consent,
     others,
+    scriptSrcs: scripts.map((s) => s.src).filter(Boolean),
+  };
+}
+
+// ---------- 같은 사이트 스크립트 파일 분석 ----------
+
+// 'product.kyobobook.co.kr' → 'kyobobook.co.kr' 처럼 사이트 단위 주소 만들기
+const SECOND_LEVEL = new Set(['co', 'or', 'go', 'ac', 'ne', 're', 'pe', 'com', 'net', 'org', 'gov', 'edu']);
+function siteKey(hostname) {
+  const parts = String(hostname || '').toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const tld = parts[parts.length - 1];
+  const sld = parts[parts.length - 2];
+  const take = tld.length === 2 && SECOND_LEVEL.has(sld) ? 3 : 2;
+  return parts.slice(-take).join('.');
+}
+
+const SKIP_SCRIPT = /jquery|swiper|slick|lodash|polyfill|bootstrap|moment|chart\.|axios|(?:^|\/)(?:framework|webpack|polyfills)-[\w]+\.js/i;
+const PRIORITY_SCRIPT = /gtm|gtag|ga360|gautil|analytics?|[\/_.-]stats?[\/_.-]|tracking|tracker|datalayer|tagging|[\/_.-]ga[\/_.-]/i;
+
+function pickScripts(srcs, pageUrl) {
+  const pageSite = siteKey(new URL(pageUrl).hostname);
+  const seen = new Set();
+  const list = [];
+  srcs.forEach((s, i) => {
+    let u;
+    try { u = new URL(s, pageUrl); } catch (e) { return; }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+    if (siteKey(u.hostname) !== pageSite) return;          // 같은 사이트만
+    if (SKIP_SCRIPT.test(u.pathname)) return;               // 흔한 라이브러리는 제외
+    const key = u.toString();
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({ url: key, order: i, priority: PRIORITY_SCRIPT.test(u.pathname) ? 0 : 1 });
+  });
+  list.sort((a, b) => a.priority - b.priority || a.order - b.order);
+  return { total: list.length, picked: list.slice(0, MAX_SCRIPT_FILES).map((x) => x.url) };
+}
+
+function fileName(url) {
+  try {
+    const p = new URL(url).pathname.split('/').filter(Boolean);
+    return p[p.length - 1] || url;
+  } catch (e) {
+    return url;
+  }
+}
+
+async function scanScripts(srcs, pageUrl, store) {
+  const { total, picked } = pickScripts(srcs, pageUrl);
+  const gtmIds = new Set();
+  const ga4Ids = new Set();
+  const files = [];
+  const deadline = Date.now() + SCRIPT_PHASE_MS;
+  let next = 0;
+
+  async function worker() {
+    while (next < picked.length && Date.now() < deadline) {
+      const url = picked[next++];
+      const name = fileName(url);
+      try {
+        const res = await fetchPage(url, { timeoutMs: SCRIPT_TIMEOUT_MS, maxBytes: MAX_SCRIPT_BYTES });
+        if (res.status !== 200) { files.push({ name, ok: false, events: 0 }); continue; }
+        const text = res.html;
+        (text.match(/\bGTM-[A-Z0-9]{4,12}\b/g) || []).forEach((id) => gtmIds.add(id));
+        if (/gtag|googletagmanager|google-analytics|measurement_?id/i.test(text)) {
+          (text.match(/\bG-[A-Z0-9]{8,12}\b/g) || []).forEach((id) => ga4Ids.add(id));
+        }
+        const events = /gtag\(|dataLayer|event_name/.test(text)
+          ? extractPageEvents(text, store, { type: 'script', id: name })
+          : 0;
+        files.push({ name, ok: true, events });
+      } catch (e) {
+        files.push({ name, ok: false, events: 0 });
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(SCRIPT_CONCURRENCY, picked.length) }, worker));
+
+  return {
+    total,
+    scanned: files.filter((f) => f.ok).length,
+    failed: files.filter((f) => !f.ok).length,
+    skipped: total - files.length,
+    withEvents: files.filter((f) => f.events > 0).map((f) => f.name),
+    gtmIds: [...gtmIds],
+    ga4Ids: [...ga4Ids],
   };
 }
 
@@ -563,7 +734,7 @@ function countBy(list) {
   return out;
 }
 
-function buildChecks(a, page, events, gtmResults) {
+function buildChecks(a, page, events, gtmResults, scriptResult) {
   const checks = [];
   const add = (status, title, detail) => checks.push({ status, title, detail });
   events = events || [];
@@ -600,7 +771,20 @@ function buildChecks(a, page, events, gtmResults) {
     add('fail', 'GA4 설치', 'GA4 설치 흔적을 찾지 못했어요.');
   }
 
+  // 스크립트 파일 분석
+  if (scriptResult && scriptResult.total > 0) {
+    const s = scriptResult;
+    let detail = `같은 사이트의 스크립트 파일 ${s.total}개 중 ${s.scanned}개를 확인했어요.`;
+    if (s.withEvents.length) detail += ` 이벤트가 들어 있는 파일: ${s.withEvents.join(', ')}`;
+    else detail += ' 이벤트 코드는 찾지 못했어요.';
+    if (s.skipped > 0) detail += ` (시간·개수 제한으로 ${s.skipped}개는 확인하지 못했어요)`;
+    add(s.withEvents.length ? 'pass' : 'info', '스크립트 파일 분석', detail);
+  }
+
   // GTM 설정 분석
+  if (a.ids.gtm.length > gtmResults.length && gtmResults.length) {
+    add('info', 'GTM 컨테이너 여러 개', `GTM ID를 ${a.ids.gtm.length}개 찾았어요(${a.ids.gtm.join(', ')}). 개발·운영 환경용이거나 다른 서비스용일 수 있어서 앞의 ${gtmResults.length}개만 분석했어요. 이벤트 표의 '찾은 곳'에서 어느 컨테이너인지 확인하세요.`);
+  }
   gtmResults.forEach((r) => {
     if (r.ok) {
       add('pass', `GTM 설정 분석 (${r.id})`, r.tagCount
@@ -618,9 +802,9 @@ function buildChecks(a, page, events, gtmResults) {
     Object.entries(countBy(a.gtmLoads)).forEach(([id, n]) => { if (n > 1) problems.push(`GTM(${id})이 ${n}번 로드돼요`); });
     Object.entries(a.configCounts).forEach(([id, n]) => { if (n > 1) problems.push(`${id} 설정(config)이 ${n}번 있어요`); });
 
-    // 같은 이벤트를 페이지 코드(gtag)와 GTM이 모두 GA4로 보내는 경우
+    // 같은 이벤트를 코드(gtag)와 GTM이 모두 GA4로 보내는 경우
     const dupEvents = events
-      .filter((ev) => ev.sources.some((s) => s.type === 'page' && s.via === 'gtag') && ev.sources.some((s) => s.type === 'gtm'))
+      .filter((ev) => ev.sources.some((s) => s.type !== 'gtm' && s.via === 'gtag') && ev.sources.some((s) => s.type === 'gtm'))
       .map((ev) => ev.name);
 
     if (problems.length) {
@@ -698,9 +882,15 @@ async function handler(req, res) {
 
     const store = createEventStore();
     const analysis = analyzeHtml(page.html, store);
+
+    // 같은 사이트 스크립트 파일에서 GTM ID, GA4 ID, 이벤트 찾기
+    const scriptResult = await scanScripts(analysis.scriptSrcs, page.finalUrl, store);
+    scriptResult.gtmIds.forEach((id) => { if (!analysis.ids.gtm.includes(id)) analysis.ids.gtm.push(id); });
+    scriptResult.ga4Ids.forEach((id) => { if (!analysis.ids.ga4.includes(id)) analysis.ids.ga4.push(id); });
+
     const gtmResults = await analyzeGtmContainers(analysis.ids.gtm, store);
     const events = store.list();
-    const checks = buildChecks(analysis, page, events, gtmResults);
+    const checks = buildChecks(analysis, page, events, gtmResults, scriptResult);
 
     // 화면의 '발견한 태그 ID'에는 GTM 안에서 찾은 GA4 ID도 함께 보여 줍니다.
     const ids = { ...analysis.ids, ga4: [...new Set([...analysis.ids.ga4, ...gtmResults.flatMap((r) => r.ga4Ids || [])])] };
@@ -715,6 +905,7 @@ async function handler(req, res) {
       others: analysis.others,
       events,
       gtm: gtmResults,
+      scripts: { total: scriptResult.total, scanned: scriptResult.scanned, withEvents: scriptResult.withEvents },
       checks,
       checkedAt: new Date().toISOString(),
     });
@@ -734,3 +925,6 @@ module.exports.buildChecks = buildChecks;
 module.exports.extractGtmEvents = extractGtmEvents;
 module.exports.createEventStore = createEventStore;
 module.exports.normalizeInput = normalizeInput;
+module.exports.extractPageEvents = extractPageEvents;
+module.exports.pickScripts = pickScripts;
+module.exports.siteKey = siteKey;
